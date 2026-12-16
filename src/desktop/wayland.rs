@@ -253,18 +253,124 @@ fn grim_frame() -> Result<RgbaImage, DesktopError> {
 
 /// `grim` with extra `selection` arguments, such as `-o NAME`.
 fn grim_capture(selection: &[String]) -> Result<RgbaImage, DesktopError> {
-    let tool = CaptureTool::Grim;
-    let output = output_within(
-        std::process::Command::new("grim")
-            .args(selection)
-            .args(["-t", "png", "-"]),
-        tool.timeout(),
-    )
-    .map_err(|e| launch_error(tool, e))?;
+    grim_capture_via(|| std::process::Command::new("grim"), selection)
+}
+
+/// Raw PPM spares grim a PNG encode and us the decode, which dominates a
+/// capture. A grim too old to know `-t ppm` is asked again for a PNG.
+fn grim_capture_via(
+    grim: impl Fn() -> std::process::Command,
+    selection: &[String],
+) -> Result<RgbaImage, DesktopError> {
+    let run = |filetype: &str| {
+        output_within(
+            grim().args(selection).args(["-t", filetype, "-"]),
+            CaptureTool::Grim.timeout(),
+        )
+        .map_err(|e| launch_error(CaptureTool::Grim, e))
+    };
+    let mut output = run("ppm")?;
+    if !output.status.success() && rejects_ppm(&output.stderr) {
+        output = run("png")?;
+    }
     if !output.status.success() {
         return Err(grim_exit_error(&output.status, &output.stderr));
     }
-    decode_png(&output.stdout)
+    decode_grim_frame(&output.stdout)
+}
+
+/// grim before PPM support dies with "invalid filetype ppm".
+fn rejects_ppm(stderr: &[u8]) -> bool {
+    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    stderr.contains("filetype") || stderr.contains("ppm")
+}
+
+/// grim writes what `-t` asked for, but a wrapper or an old build may answer
+/// with a PNG regardless, so the bytes decide how to read them.
+fn decode_grim_frame(bytes: &[u8]) -> Result<RgbaImage, DesktopError> {
+    if bytes.starts_with(PNG_SIGNATURE) {
+        decode_png(bytes)
+    } else {
+        parse_ppm(bytes)
+    }
+}
+
+const PNG_SIGNATURE: &[u8] = b"\x89PNG\r\n\x1a\n";
+/// The most RGBA bytes a capture may take, as for the composed canvas.
+const MAX_FRAME_BYTES: usize = 1 << 30;
+/// No real desktop is wider or taller; a larger header is corruption.
+const MAX_FRAME_SIDE: u32 = 1 << 16;
+
+/// Binary PPM (`P6`, 8 bits per channel), the only variant grim writes.
+///
+/// The header is trusted for nothing: the pixel count it announces must equal
+/// the bytes that actually arrived, so the allocation is never larger than
+/// data already in memory.
+fn parse_ppm(bytes: &[u8]) -> Result<RgbaImage, DesktopError> {
+    let bad = |what: &str| DesktopError::Backend(format!("grim PPM: {what}"));
+    let mut at = 0;
+    // Header fields are separated by whitespace, and `#` starts a comment
+    // that runs to the end of the line.
+    let mut field = || -> Option<&[u8]> {
+        loop {
+            match bytes.get(at)? {
+                b'#' => {
+                    while *bytes.get(at)? != b'\n' {
+                        at += 1;
+                    }
+                }
+                b if b.is_ascii_whitespace() => at += 1,
+                _ => break,
+            }
+        }
+        let start = at;
+        while bytes.get(at).is_some_and(|b| !b.is_ascii_whitespace()) {
+            at += 1;
+        }
+        Some(&bytes[start..at])
+    };
+    // Plain digits only: no sign, and nothing a u32 cannot hold.
+    let number = |text: Option<&[u8]>| -> Option<u32> {
+        let text =
+            text.filter(|t| !t.is_empty() && t.len() <= 10 && t.iter().all(u8::is_ascii_digit))?;
+        std::str::from_utf8(text).ok()?.parse().ok()
+    };
+    if field() != Some(b"P6") {
+        return Err(bad("not a binary PPM"));
+    }
+    let (width, height, depth) = (number(field()), number(field()), number(field()));
+    let (Some(width), Some(height), Some(255)) = (width, height, depth) else {
+        return Err(bad("unsupported header"));
+    };
+    if width == 0 || height == 0 || width > MAX_FRAME_SIDE || height > MAX_FRAME_SIDE {
+        return Err(bad(&format!("implausible size {width}x{height}")));
+    }
+    let (width_px, height_px) = (width as usize, height as usize);
+    let pixel_count = width_px
+        .checked_mul(height_px)
+        .ok_or_else(|| bad("size overflows"))?;
+    let (rgb_len, rgba_len) = pixel_count
+        .checked_mul(3)
+        .zip(pixel_count.checked_mul(4))
+        .ok_or_else(|| bad("size overflows"))?;
+    if rgba_len > MAX_FRAME_BYTES {
+        return Err(bad(&format!("{width}x{height} is too large")));
+    }
+    // Exactly one whitespace byte separates the header from the pixels.
+    let pixels = bytes.get(at + 1..).ok_or_else(|| bad("truncated"))?;
+    if pixels.len() != rgb_len {
+        return Err(bad(&format!(
+            "{width}x{height} needs {rgb_len} pixel bytes, got {}",
+            pixels.len()
+        )));
+    }
+    let (rgb, _) = pixels.as_chunks::<3>();
+    let mut rgba = vec![0u8; rgba_len];
+    let (out, _) = rgba.as_chunks_mut::<4>();
+    for (out, [r, g, b]) in out.iter_mut().zip(rgb) {
+        *out = [*r, *g, *b, 255];
+    }
+    RgbaImage::from_raw(width, height, rgba).ok_or_else(|| bad("size does not match the header"))
 }
 
 fn grim_exit_error(status: &std::process::ExitStatus, stderr: &[u8]) -> DesktopError {
@@ -1027,7 +1133,7 @@ fn blank_canvas(bounds: Rect) -> Result<RgbaImage, DesktopError> {
         .checked_mul(bounds.height as usize)
         .and_then(|count| count.checked_mul(4))
         .ok_or_else(|| DesktopError::Backend("capture canvas is too large".into()))?;
-    if pixels > 1 << 30 {
+    if pixels > MAX_FRAME_BYTES {
         return Err(DesktopError::Backend(format!(
             "capture canvas is too large ({} bytes)",
             pixels
@@ -1415,6 +1521,279 @@ impl Driver for WaylandDesktop {
             capture: true,
             ..Capabilities::default()
         }
+    }
+}
+
+#[cfg(test)]
+mod grim_frames {
+    use super::*;
+
+    fn ppm(header: &str, pixels: &[u8]) -> Vec<u8> {
+        [header.as_bytes(), pixels].concat()
+    }
+
+    fn png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        RgbaImage::from_pixel(width, height, image::Rgba(rgba))
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+        bytes.into_inner()
+    }
+
+    #[test]
+    fn grims_ppm_becomes_opaque_rgba() {
+        let image = parse_ppm(&ppm("P6\n2 1\n255\n", &[1, 2, 3, 4, 5, 6])).unwrap();
+        assert_eq!(image.dimensions(), (2, 1));
+        assert_eq!(image.get_pixel(0, 0).0, [1, 2, 3, 255]);
+        assert_eq!(image.get_pixel(1, 0).0, [4, 5, 6, 255]);
+    }
+
+    #[test]
+    fn rows_stay_in_order() {
+        let pixels: Vec<u8> = (0..2 * 3 * 3).collect();
+        let image = parse_ppm(&ppm("P6\n2 3\n255\n", &pixels)).unwrap();
+        assert_eq!(image.get_pixel(1, 0).0, [3, 4, 5, 255]);
+        assert_eq!(image.get_pixel(0, 2).0, [12, 13, 14, 255]);
+        assert_eq!(image.get_pixel(1, 2).0, [15, 16, 17, 255]);
+    }
+
+    #[test]
+    fn pixel_bytes_that_look_like_whitespace_or_comments_are_pixels() {
+        // 0x0a, 0x20 and 0x23 ('#') directly after the header.
+        let image = parse_ppm(&ppm("P6\n1 2\n255\n", &[10, 32, 35, 35, 10, 32])).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [10, 32, 35, 255]);
+        assert_eq!(image.get_pixel(0, 1).0, [35, 10, 32, 255]);
+    }
+
+    #[test]
+    fn headers_may_use_any_whitespace_and_comments() {
+        let image = parse_ppm(&ppm("P6 # made by hand\n1\t1\r\n255 ", &[7, 8, 9])).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [7, 8, 9, 255]);
+        let image = parse_ppm(&ppm("P6\n# a\n# b\n1 # c\n1\n# d\n255\n", &[7, 8, 9])).unwrap();
+        assert_eq!(image.get_pixel(0, 0).0, [7, 8, 9, 255]);
+    }
+
+    #[test]
+    fn a_truncated_frame_is_an_error() {
+        let pixels = [1, 2, 3, 4, 5, 6];
+        for cut in 0..pixels.len() {
+            let bytes = ppm("P6\n2 1\n255\n", &pixels[..cut]);
+            assert!(parse_ppm(&bytes).is_err(), "{cut} pixel bytes");
+        }
+        let whole = ppm("P6\n2 1\n255\n", &pixels);
+        for cut in 0..whole.len() - pixels.len() {
+            assert!(parse_ppm(&whole[..cut]).is_err(), "{cut} bytes");
+        }
+    }
+
+    #[test]
+    fn bytes_after_the_pixels_are_an_error() {
+        for extra in [&[0][..], b"\n", &[1, 2, 3]] {
+            let bytes = ppm("P6\n1 1\n255\n", &[[1, 2, 3].as_slice(), extra].concat());
+            assert!(parse_ppm(&bytes).is_err(), "{extra:?}");
+        }
+    }
+
+    #[test]
+    fn a_huge_header_is_refused_without_allocating_for_it() {
+        // 4 GiB of RGB announced, three bytes sent. Were the header trusted
+        // for the allocation, these would abort the test process.
+        for header in [
+            "P6\n4294967295 4294967295\n255\n",
+            "P6\n65536 65536\n255\n",
+            "P6\n65535 65535\n255\n",
+            "P6\n40000 40000\n255\n",
+            "P6\n1 65537\n255\n",
+            "P6\n99999999999 1\n255\n",
+        ] {
+            let error = parse_ppm(&ppm(header, &[1, 2, 3])).unwrap_err();
+            assert!(error.to_string().contains("PPM"), "{header:?}: {error}");
+        }
+    }
+
+    #[test]
+    fn a_side_beyond_any_real_desktop_is_refused_even_when_the_bytes_match() {
+        let side = MAX_FRAME_SIDE as usize + 1;
+        for header in [
+            format!("P6\n{side} 1\n255\n"),
+            format!("P6\n1 {side}\n255\n"),
+        ] {
+            let error = parse_ppm(&ppm(&header, &vec![0; side * 3])).unwrap_err();
+            assert!(error.to_string().contains("implausible"), "{error}");
+        }
+        // The largest side itself is fine.
+        let side = MAX_FRAME_SIDE as usize;
+        let image = parse_ppm(&ppm(&format!("P6\n{side} 1\n255\n"), &vec![7; side * 3])).unwrap();
+        assert_eq!(image.dimensions(), (MAX_FRAME_SIDE, 1));
+    }
+
+    #[test]
+    fn a_frame_over_the_size_cap_is_refused_even_when_all_its_bytes_arrive() {
+        // 16385 x 16384 RGBA is one row over MAX_FRAME_BYTES. The check
+        // precedes any payload comparison, so no payload is needed.
+        let error = parse_ppm(&ppm("P6\n16385 16384\n255\n", &[0; 3])).unwrap_err();
+        assert!(error.to_string().contains("too large"), "{error}");
+    }
+
+    #[test]
+    fn only_eight_bit_binary_ppm_is_accepted() {
+        let one = [1, 2, 3];
+        for (name, bytes) in [
+            ("empty", Vec::new()),
+            ("text ppm", ppm("P3\n1 1\n255\n", &one)),
+            ("pgm", ppm("P5\n1 1\n255\n", &[1])),
+            ("png", png(1, 1, [1, 2, 3, 255])),
+            ("16 bit", ppm("P6\n1 1\n65535\n", &[0; 6])),
+            ("maxval 254", ppm("P6\n1 1\n254\n", &one)),
+            ("maxval 1", ppm("P6\n1 1\n1\n", &one)),
+            ("maxval 0", ppm("P6\n1 1\n0\n", &one)),
+            ("no size", ppm("P6\n", &[])),
+            ("no maxval", ppm("P6\n1 1\n", &one)),
+            ("zero width", ppm("P6\n0 1\n255\n", &[])),
+            ("zero height", ppm("P6\n1 0\n255\n", &[])),
+            ("negative", ppm("P6\n-1 1\n255\n", &one)),
+            ("signed", ppm("P6\n+1 1\n255\n", &one)),
+            ("fractional", ppm("P6\n1.0 1\n255\n", &one)),
+            ("lowercase magic", ppm("p6\n1 1\n255\n", &one)),
+            ("no whitespace after magic", ppm("P61 1\n255\n", &one)),
+            ("no whitespace before pixels", b"P6\n1 1\n255".to_vec()),
+            ("header only", b"P6\n1 1\n255\n".to_vec()),
+            ("unterminated comment", b"P6 # forever".to_vec()),
+            ("comment glued to maxval", ppm("P6\n1 1\n255#x\n", &one)),
+        ] {
+            assert!(parse_ppm(&bytes).is_err(), "{name}");
+        }
+    }
+
+    /// A stand-in for `grim`, run through `sh` so that no executable bit or
+    /// PATH change is needed. It logs its arguments, one run per line, to
+    /// `args`, then runs `body` with `$D` set to its own directory.
+    struct FakeGrim {
+        dir: tempfile::TempDir,
+    }
+
+    impl FakeGrim {
+        fn new(body: &str) -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let script = format!("D=$(dirname \"$0\")\necho \"$*\" >> \"$D/args\"\n{body}\n");
+            std::fs::write(dir.path().join("grim.sh"), script).unwrap();
+            Self { dir }
+        }
+
+        fn file(self, name: &str, bytes: &[u8]) -> Self {
+            std::fs::write(self.dir.path().join(name), bytes).unwrap();
+            self
+        }
+
+        fn command(&self) -> std::process::Command {
+            let mut command = std::process::Command::new("sh");
+            command.arg(self.dir.path().join("grim.sh"));
+            command
+        }
+
+        fn runs(&self) -> Vec<String> {
+            std::fs::read_to_string(self.dir.path().join("args"))
+                .unwrap_or_default()
+                .lines()
+                .map(str::to_owned)
+                .collect()
+        }
+
+        fn capture(&self, selection: &[&str]) -> Result<RgbaImage, DesktopError> {
+            let selection: Vec<String> = selection.iter().map(|s| (*s).to_owned()).collect();
+            grim_capture_via(|| self.command(), &selection)
+        }
+    }
+
+    const SERVES_BOTH: &str = r#"case "$*" in
+*"-t ppm"*) cat "$D/frame.ppm" ;;
+*"-t png"*) cat "$D/frame.png" ;;
+esac"#;
+
+    #[test]
+    fn grim_is_asked_for_ppm_with_its_selection_and_read_as_ppm() {
+        let grim = FakeGrim::new(SERVES_BOTH)
+            .file("frame.ppm", &ppm("P6\n2 1\n255\n", &[1, 2, 3, 4, 5, 6]))
+            // A PNG of another colour would show up if the wrong one was read.
+            .file("frame.png", &png(2, 1, [9, 9, 9, 255]));
+        let image = grim.capture(&["-o", "DP-4", "-s", "0.5"]).unwrap();
+        assert_eq!(image.get_pixel(1, 0).0, [4, 5, 6, 255]);
+        assert_eq!(grim.runs(), ["-o DP-4 -s 0.5 -t ppm -"]);
+    }
+
+    #[test]
+    fn an_old_grim_that_rejects_ppm_is_asked_for_a_png() {
+        let grim = FakeGrim::new(
+            r#"case "$*" in
+*"-t ppm"*) echo "invalid filetype ppm" >&2; exit 1 ;;
+*) cat "$D/frame.png" ;;
+esac"#,
+        )
+        .file("frame.png", &png(3, 2, [10, 20, 30, 255]));
+        let image = grim.capture(&["-o", "eDP-2"]).unwrap();
+        assert_eq!(image.dimensions(), (3, 2));
+        assert_eq!(image.get_pixel(2, 1).0, [10, 20, 30, 255]);
+        assert_eq!(grim.runs(), ["-o eDP-2 -t ppm -", "-o eDP-2 -t png -"]);
+    }
+
+    #[test]
+    fn a_png_answer_to_a_ppm_request_is_still_decoded() {
+        let grim =
+            FakeGrim::new(r#"cat "$D/frame.png""#).file("frame.png", &png(2, 2, [1, 2, 3, 255]));
+        let image = grim.capture(&[]).unwrap();
+        assert_eq!(image.dimensions(), (2, 2));
+        assert_eq!(image.get_pixel(1, 1).0, [1, 2, 3, 255]);
+        assert_eq!(grim.runs().len(), 1);
+    }
+
+    #[test]
+    fn other_failures_are_not_retried_and_keep_their_message() {
+        let grim = FakeGrim::new(
+            r#"echo "compositor doesn't support the wlr-screencopy-unstable-v1 protocol" >&2; exit 1"#,
+        );
+        let error = grim.capture(&[]).unwrap_err();
+        assert!(matches!(error, DesktopError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("wlr-screencopy"), "{error}");
+        assert_eq!(grim.runs().len(), 1);
+
+        let grim = FakeGrim::new("exit 3");
+        let error = grim.capture(&[]).unwrap_err();
+        assert!(matches!(error, DesktopError::Unavailable(_)), "{error:?}");
+        assert!(error.to_string().contains("grim exited"), "{error}");
+        assert_eq!(grim.runs().len(), 1);
+    }
+
+    #[test]
+    fn a_png_fallback_that_also_fails_reports_the_second_error() {
+        let grim = FakeGrim::new(
+            r#"case "$*" in
+*"-t ppm"*) echo "invalid filetype ppm" >&2 ;;
+*) echo "no such output" >&2 ;;
+esac
+exit 1"#,
+        );
+        let error = grim.capture(&[]).unwrap_err();
+        assert!(error.to_string().contains("no such output"), "{error}");
+        assert_eq!(grim.runs().len(), 2);
+    }
+
+    #[test]
+    fn a_truncated_or_padded_stream_from_grim_is_an_error() {
+        for payload in [
+            ppm("P6\n2 1\n255\n", &[1, 2, 3]),
+            ppm("P6\n1 1\n255\n", &[1, 2, 3, 4]),
+        ] {
+            let grim = FakeGrim::new(r#"cat "$D/frame.ppm""#).file("frame.ppm", &payload);
+            let error = grim.capture(&[]).unwrap_err();
+            assert!(matches!(error, DesktopError::Backend(_)), "{error:?}");
+        }
+    }
+
+    #[test]
+    fn a_grim_that_is_not_installed_still_says_how_to_install_it() {
+        let error = grim_capture_via(|| std::process::Command::new("deskdive-no-such-grim"), &[])
+            .unwrap_err();
+        assert!(matches!(error, DesktopError::Unavailable(_)), "{error:?}");
     }
 }
 
