@@ -162,6 +162,45 @@ fn extensions(report: &mut Report) {
     }
 }
 
+/// Hyprland is the instance signature capture detection already trusts, or a
+/// desktop name of Hyprland. Neither path runs `hyprctl`.
+#[cfg(target_os = "linux")]
+fn hyprland_session_from(signature: Option<&str>, current_desktop: Option<&str>) -> bool {
+    let signed_in = signature.is_some_and(|value| !value.trim().is_empty());
+    let named = current_desktop.is_some_and(|desktop| {
+        desktop
+            .split(':')
+            .any(|part| part.trim().eq_ignore_ascii_case("hyprland"))
+    });
+    signed_in || named
+}
+
+#[cfg(target_os = "linux")]
+fn hyprland_session() -> bool {
+    hyprland_session_from(
+        std::env::var("HYPRLAND_INSTANCE_SIGNATURE").ok().as_deref(),
+        std::env::var("XDG_CURRENT_DESKTOP").ok().as_deref(),
+    )
+}
+
+/// Grim on Hyprland still publishes one fused output with id `wayland`.
+/// Returning this sentence does not capture per output.
+#[cfg(target_os = "linux")]
+fn hyprland_grim_synthetic_detail<'a>(
+    hyprland: bool,
+    capture: &str,
+    monitor_ids: impl IntoIterator<Item = &'a str>,
+) -> Option<&'static str> {
+    if !hyprland || capture != "grim" {
+        return None;
+    }
+    let mut ids = monitor_ids.into_iter();
+    match (ids.next(), ids.next()) {
+        (Some("wayland"), None) => Some("Hyprland, grim, one synthetic monitor"),
+        _ => None,
+    }
+}
+
 /// Wayland has no X11 extensions to probe and no native overlay yet, so it
 /// reports the parts that exist and says plainly which do not.
 #[cfg(target_os = "linux")]
@@ -197,6 +236,13 @@ async fn wayland_display(report: &mut Report) -> Result<(), super::Error> {
     };
     let via = desktop.capture_backend().unwrap_or("Wayland capture");
     report.check("Wayland capture", true, format!("via {via}"), "");
+    if let Some(detail) = hyprland_grim_synthetic_detail(
+        hyprland_session(),
+        via,
+        obs.monitors.iter().map(|monitor| monitor.id.as_str()),
+    ) {
+        report.check("Hyprland monitors", true, detail, "");
+    }
     for m in &obs.monitors {
         let b = m.bounds;
         report.check(
@@ -521,4 +567,58 @@ pub async fn run(
     models(&mut report, &config).await;
     report.print(json)?;
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::{hyprland_grim_synthetic_detail, hyprland_session_from};
+
+    #[test]
+    fn hyprland_grim_reports_one_synthetic_monitor() {
+        assert_eq!(
+            hyprland_grim_synthetic_detail(true, "grim", ["wayland"]),
+            Some("Hyprland, grim, one synthetic monitor")
+        );
+    }
+
+    #[test]
+    fn synthetic_monitor_line_stays_off_kde_sway_and_real_outputs() {
+        assert_eq!(
+            hyprland_grim_synthetic_detail(false, "grim", ["wayland"]),
+            None,
+            "sway and other grim sessions are not labeled Hyprland"
+        );
+        assert_eq!(
+            hyprland_grim_synthetic_detail(true, "spectacle", ["wayland"]),
+            None
+        );
+        assert_eq!(
+            hyprland_grim_synthetic_detail(true, "KWin ScreenShot2", ["eDP-1"]),
+            None
+        );
+        assert_eq!(
+            hyprland_grim_synthetic_detail(true, "grim", ["DP-1", "DP-2"]),
+            None
+        );
+        assert_eq!(
+            hyprland_grim_synthetic_detail(true, "grim", ["wayland", "DP-1"]),
+            None
+        );
+        assert_eq!(
+            hyprland_grim_synthetic_detail(true, "grim", std::iter::empty()),
+            None
+        );
+    }
+
+    #[test]
+    fn hyprland_session_uses_the_instance_signature_or_desktop_name() {
+        assert!(hyprland_session_from(Some("abc"), Some("KDE")));
+        assert!(hyprland_session_from(None, Some("Hyprland")));
+        assert!(hyprland_session_from(None, Some("HYPRLAND")));
+        assert!(hyprland_session_from(Some("  "), Some("ubuntu:Hyprland")));
+        assert!(!hyprland_session_from(Some("  "), Some("sway")));
+        assert!(!hyprland_session_from(None, Some("ubuntu:GNOME")));
+        assert!(!hyprland_session_from(None, Some("KDE")));
+        assert!(!hyprland_session_from(None, None));
+    }
 }
