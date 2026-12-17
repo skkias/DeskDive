@@ -280,9 +280,12 @@ fn grim_capture_via(
 }
 
 /// grim before PPM support dies with "invalid filetype ppm".
+/// A real write failure (`Failed to write ppm`) must not match: retrying it
+/// as PNG would hide the error when the second attempt succeeds.
 fn rejects_ppm(stderr: &[u8]) -> bool {
-    let stderr = String::from_utf8_lossy(stderr).to_ascii_lowercase();
-    stderr.contains("filetype") || stderr.contains("ppm")
+    String::from_utf8_lossy(stderr)
+        .to_ascii_lowercase()
+        .contains("invalid filetype")
 }
 
 /// grim writes what `-t` asked for, but a wrapper or an old build may answer
@@ -1760,6 +1763,19 @@ esac"#,
         let error = grim.capture(&[]).unwrap_err();
         assert!(matches!(error, DesktopError::Unavailable(_)), "{error:?}");
         assert!(error.to_string().contains("grim exited"), "{error}");
+        assert_eq!(grim.runs().len(), 1);
+
+        // grim's own write error names ppm. A PNG retry that succeeds must
+        // not turn that into a successful capture.
+        let grim = FakeGrim::new(
+            r#"case "$*" in
+*"-t ppm"*) echo "Failed to write ppm; only 1 of 2 bytes written" >&2; exit 1 ;;
+*) cat "$D/frame.png" ;;
+esac"#,
+        )
+        .file("frame.png", &png(1, 1, [9, 9, 9, 255]));
+        let error = grim.capture(&[]).unwrap_err();
+        assert!(error.to_string().contains("Failed to write ppm"), "{error}");
         assert_eq!(grim.runs().len(), 1);
     }
 
