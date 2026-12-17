@@ -29,4 +29,8 @@ Current native Wayland capabilities:
 - **KDE Plasma registration**: Run `deskdive register` once (or `deskdive register --overwrite` to update an existing entry while keeping unrelated keys) so KWin authorizes `ScreenShot2` in `~/.local/share/applications/deskdive.desktop`. `deskdive doctor` checks whether the entry is present without modifying it.
 - **Read-only safety guardrail**: Native Wayland pointer/keyboard injection and native Wayland HUD rendering are not merged on `main` yet (slated for `v0.4.0`). Because DeskDive cannot show a local `Confirm` overlay or let physical input take back control on native Wayland without input control, sessions without input support refuse desktop-mutating actions (clicks, typing, opening URLs, launching apps, and focusing windows) and allow only screen observation, annotation, waiting, and stopping.
 
+### Hyprland and other wlroots compositors
+
+On the `grim` path (Hyprland and other wlroots compositors), DeskDive reports one synthetic monitor whose id is `wayland`, whose scale is 1.0, and whose bounds are the whole `grim` image. `active_window()` on that path returns `None`. Per-output native resolution and real scale are the KDE path (KWin `ScreenShot2` / `place_monitors`), not Hyprland.
+
 Until native Wayland HUD and input support ship, Wayland desktops that provide XWayland continue to use XWayland by default (`deskdive doctor` reports which path is active). Pass `--session wayland` to test native Wayland capture directly.
